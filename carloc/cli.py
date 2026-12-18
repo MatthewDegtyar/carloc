@@ -5,6 +5,8 @@ Three commands that each run end to end on their own:
     carloc count  VIDEO --start S --end E   detect + track + atomically count parked cars
     carloc zone   CODE                      fetch a ParkMobile on-street zone's geometry
     carloc survey VIDEO                      score on-street parking density across a video
+    carloc blocks --bbox W,S,E,N             DC: paid parking-lane boxes from DDOT's blockfaces
+    carloc intersect A B --bbox W,S,E,N      DC: lat/lon of a street crossing, for anchoring
 
 `count` is the core vision pipeline (carloc/pipeline.py). Absolute lat/lon needs
 per-street anchoring (see the README); by default it reports each car's position
@@ -44,10 +46,11 @@ def _cmd_count(args) -> int:
                             c.n_detections, c.n_tracklets])
         print(f"wrote {args.out}")
     return 0
-    return 0
 
 
 def _cmd_zone(args) -> int:
+    if args.city == "dc":
+        return _zone_dc(args)
     from carloc.parkmobile import fetch
 
     zone = fetch(args.code, supplier_id=args.supplier)
@@ -67,6 +70,83 @@ def _cmd_zone(args) -> int:
              for i, (lo, la) in enumerate(zone.points)],
             args.kml, name=f"ParkMobile zone {zone.signage_code}")
         print(f"wrote {args.kml}")
+    return 0
+
+
+def _zone_dc(args) -> int:
+    from carloc.dcgis import fetch_zone
+
+    faces = fetch_zone(args.code)
+    if not faces:
+        print(f"zone {args.code}: no DDOT block face carries it", file=sys.stderr)
+        return 1
+    print(f"zone {args.code}  ·  {len(faces)} block face(s)  ·  "
+          f"{sum(f.spaces or 0 for f in faces)} spaces (DDOT count)")
+    for f in faces:
+        print(f"  {f.block} ({f.side})  spaces {f.spaces}  RPP {f.rpp_zone or '-'}")
+        print(f"      {f.policy or 'no meter policy'}")
+    if args.kml:
+        from carloc.export import points_to_kml
+        points_to_kml(
+            [{"name": f"{f.block} ({f.side})", "lon": lo, "lat": la, "props": {}}
+             for f in faces for lo, la in (f.line[0], f.line[-1])],
+            args.kml, name=f"DC ParkMobile zone {args.code}")
+        print(f"wrote {args.kml}")
+    return 0
+
+
+def _bbox(text: str) -> tuple[float, float, float, float]:
+    west, south, east, north = (float(v) for v in text.split(","))
+    if not (west < east and south < north):
+        raise SystemExit("--bbox is W,S,E,N in degrees, e.g. -77.035,38.900,-77.028,38.904")
+    return west, south, east, north
+
+
+def _cmd_blocks(args) -> int:
+    import json
+
+    from carloc.dcgis import fetch_blockfaces, to_zoneboxes
+    from carloc.zonebox import to_geojson
+
+    faces = fetch_blockfaces(*_bbox(args.bbox))
+    metered = [f for f in faces if f.metered]
+    permit_only = [f for f in faces if f.rpp_zone and not f.metered]
+    boxes = to_zoneboxes(faces, inner_m=args.inner, outer_m=args.outer)
+    print(f"{len(faces)} block faces  ·  {len(metered)} metered "
+          f"({sum(f.spaces or 0 for f in metered)} spaces)  ·  "
+          f"{len(permit_only)} unmetered with an RPP zone (permit — not enforceable plateless)")
+    print(f"{len(boxes)} lane boxes  ·  lane band {args.inner}-{args.outer} m from "
+          "centreline, ASSUMED (calibrated=False)")
+    if args.geojson:
+        with open(args.geojson, "w") as fh:
+            json.dump(to_geojson(boxes, source="DDOT Parking Blockface (DC GIS); "
+                                 "lane offset ASSUMED"), fh)
+        print(f"wrote {args.geojson}")
+    if args.out:
+        with open(args.out, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["block", "side", "zone", "rpp_zone", "spaces", "metered", "policy"])
+            for f in faces:
+                w.writerow([f.block, f.side, f.zone or "", f.rpp_zone or "",
+                            f.spaces if f.spaces is not None else "", f.metered,
+                            f.policy or ""])
+        print(f"wrote {args.out}")
+    return 0
+
+
+def _cmd_intersect(args) -> int:
+    from carloc.dcgis import fetch_blockfaces, intersection
+
+    faces = fetch_blockfaces(*_bbox(args.bbox))
+    hit = intersection(faces, args.street_a, args.street_b)
+    if hit is None:
+        streets = sorted({f.street for f in faces})
+        print(f"{args.street_a} x {args.street_b}: not found in this box. "
+              f"Streets here: {', '.join(streets)}", file=sys.stderr)
+        return 1
+    lat, lon, gap = hit
+    print(f"{lat:.6f}, {lon:.6f}   (streets come within {gap:.0f} m — "
+          "use as the anchor sigma)")
     return 0
 
 
@@ -163,9 +243,27 @@ def main(argv=None) -> int:
 
     z = sub.add_parser("zone", help="fetch a ParkMobile on-street zone by signage code")
     z.add_argument("code")
+    z.add_argument("--city", choices=("miami", "dc"), default="miami",
+                   help="miami: ParkMobile API · dc: DDOT's published blockfaces")
     z.add_argument("--supplier", default="978040", help="supplierId (default Miami)")
     z.add_argument("--kml", help="write the zone anchors to this KML path")
     z.set_defaults(func=_cmd_zone)
+
+    b = sub.add_parser("blocks", help="DC: paid parking-lane boxes from DDOT blockfaces")
+    b.add_argument("--bbox", required=True, help="W,S,E,N in degrees")
+    b.add_argument("--inner", type=float, default=3.3,
+                   help="near edge of the parking lane, metres from centreline")
+    b.add_argument("--outer", type=float, default=5.9,
+                   help="far edge of the parking lane, metres from centreline")
+    b.add_argument("--geojson", help="write the lane boxes as GeoJSON")
+    b.add_argument("--out", help="write every block face (metered or not) as CSV")
+    b.set_defaults(func=_cmd_blocks)
+
+    x = sub.add_parser("intersect", help="DC: lat/lon of a street crossing, for anchors")
+    x.add_argument("street_a", help='e.g. "13TH ST NW"')
+    x.add_argument("street_b", help='e.g. "L ST NW"')
+    x.add_argument("--bbox", required=True, help="W,S,E,N in degrees, around the crossing")
+    x.set_defaults(func=_cmd_intersect)
 
     s = sub.add_parser("survey", help="score on-street parking density across a whole video")
     s.add_argument("video")

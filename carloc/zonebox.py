@@ -111,6 +111,15 @@ def _frame(lat0: float):
     return mx, my
 
 
+def _mean_lat(ways: list[dict]) -> float:
+    """Reference latitude for the local frame, taken from the data itself.
+
+    Was hard-coded to Miami (25.75), which in DC (38.9) stretches east-west
+    distances by ~15% -- enough to push anchors past `ANCHOR_SNAP_M`."""
+    lats = [p["lat"] for way in ways for p in (way.get("geometry") or [])]
+    return float(np.mean(lats)) if lats else 0.0
+
+
 def _signed_distance_to_edges(point_m: np.ndarray, corners_m: np.ndarray) -> float:
     """Distance from a point to the polygon boundary, positive inside.
 
@@ -120,14 +129,19 @@ def _signed_distance_to_edges(point_m: np.ndarray, corners_m: np.ndarray) -> flo
     inside = True
     best = float("inf")
     n = len(corners_m)
+    # Left normals point inward only for a counter-clockwise ring. `build()`
+    # winds right-side boxes clockwise, which used to call a car parked dead
+    # centre in one OUTSIDE -- so take the winding from the shoelace sign.
+    x, y = corners_m[:, 0], corners_m[:, 1]
+    winding = 1.0 if float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) >= 0 else -1.0
     for i in range(n):
         a, b = corners_m[i], corners_m[(i + 1) % n]
         edge = b - a
         length = np.linalg.norm(edge)
         if length < 1e-9:
             continue
-        normal = np.array([-edge[1], edge[0]]) / length
-        # Corners are wound consistently, so a consistent sign means inside.
+        normal = winding * np.array([-edge[1], edge[0]]) / length
+        # With the normal oriented inward, a consistent sign means inside.
         signed = float((point_m - a) @ normal)
         if signed < 0:
             inside = False
@@ -160,7 +174,7 @@ def paid_segments(ways: list[dict], zones, snap_m: float = ANCHOR_SNAP_M) -> dic
     Keyed by (way id, vertex index) so a long street can be paid on one stretch
     and free on another, which is how corridors actually work.
     """
-    lat0 = 25.75
+    lat0 = _mean_lat(ways)
     mx, my = _frame(lat0)
 
     starts, ends, keys = [], [], []
@@ -288,7 +302,9 @@ def calibrate_from_observations(fixes: np.ndarray, ways: list[dict],
     return lower, upper
 
 
-def to_geojson(boxes: list[ZoneBox]) -> dict:
+def to_geojson(boxes: list[ZoneBox],
+               source: str = "ParkMobile zone anchors + OSM centreline; lane offset ASSUMED"
+               ) -> dict:
     return {
         "type": "FeatureCollection",
         "features": [{
@@ -299,7 +315,7 @@ def to_geojson(boxes: list[ZoneBox]) -> dict:
                 "length_m": b.length_m, "width_m": b.width_m, "est_spaces": b.spaces,
                 "ambiguous_band_m": round(b.ambiguous_band_m, 2),
                 "calibrated": b.calibrated,
-                "source": "ParkMobile zone anchors + OSM centreline; lane offset ASSUMED",
+                "source": source,
             },
         } for b in boxes],
     }
@@ -347,7 +363,7 @@ def character(zones, ways: list[dict]) -> dict:
 
     import numpy as np
 
-    lat0 = 25.77
+    lat0 = _mean_lat(ways)
     mx, my = _frame(lat0)
     starts, ends, classes = [], [], []
     for way in ways:

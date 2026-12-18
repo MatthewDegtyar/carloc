@@ -272,6 +272,33 @@ fewer false/brief detections). `carloc.confidence.sweep` runs a whole battery:
 the count at each threshold with a bootstrap 90% CI. Each `ParkedCar` also carries
 a per-car `confidence` (0–1) from how many frames it was tracked across.
 
+### Washington DC
+
+DC is easier than Miami on the data side: DDOT publishes a
+[Parking Blockface](https://maps2.dcgis.dc.gov/dcgis/rest/services/DCGIS_DATA/Transportation_Parking_WebMercator/MapServer/0)
+layer where every row is one side of one block, with its ParkMobile zone number,
+meter hours/rate, RPP permit zone and space count. So zones come from the city's
+own inventory rather than from probing ParkMobile, and each lane box is built on
+the side DDOT names (one box per face, not a guess at both sides).
+
+```bash
+carloc blocks --bbox=-77.035,38.900,-77.028,38.904 --geojson dc_boxes.geojson --out faces.csv
+carloc intersect "13TH ST NW" "L ST NW" --bbox=-77.035,38.900,-77.028,38.904
+carloc zone --city dc 21167
+```
+
+`intersect` turns two street-name blades read off the video into a `(lat, lon)`
+for `Trajectory.from_anchors`. In Python: `carloc.dcgis.fetch_blockfaces(...)`,
+`to_zoneboxes(...)`, `intersection(...)`; the boxes feed `downtown.judge` and
+`zonebox.classify` unchanged.
+
+What is still assumed: DDOT draws each side ~3 m off the centreline (measured),
+not at the kerb, so the parking lane is still the 3.3–5.9 m design default
+(`--inner/--outer`), and DC streets vary in width more than Brickell's. Run
+`zonebox.calibrate_from_observations` on the first DC pass before trusting
+verdicts. Unmetered RPP-only faces are reported but not boxed: a permit is not
+visible without the plate.
+
 ## Repository layout
 
 ```
@@ -287,6 +314,7 @@ carloc/                the package
   tracking.py          associate → triangulate → slot  (atomic counting)
   dashcam.py           yaw + scene-motion odometry (relative trajectory from video)
   parkmobile.py        ParkMobile on-street zone API client        ┐ optional
+  dcgis.py             DC: DDOT blockfaces → zones + lane boxes    │
   zonebox.py           parking-lane polygons + in-zone verdict     │ extras
   sightings.py         sightings log, presence query, overstay     │
   export.py            KML / CSV export (axis-order-safe)          │
